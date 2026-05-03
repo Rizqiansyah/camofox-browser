@@ -652,6 +652,18 @@ Outbound connections are made to: (1) URLs the agent navigates to (core function
 
 Two subprocesses may be spawned: (1) the Camoufox browser engine (core functionality, `lib/launcher.js`), (2) yt-dlp for YouTube transcript extraction (optional, `plugins/youtube/youtube.js`). Both are isolated in dedicated files separate from route handlers.
 
+## Fork Maintenance
+
+This repo is maintained in Akbar's fork with a strict `origin`/`upstream` model.
+
+- detailed maintenance guide: `docs/akbar-fork-maintenance.md`
+- `origin` = `Rizqiansyah/camofox-browser`
+- `upstream` = `jo-inc/camofox-browser`
+- `upstream-main` = clean upstream mirror branch
+- `akbar-main` = maintained Akbar branch
+
+If you are updating the fork from upstream, read `docs/akbar-fork-maintenance.md` before doing branch or rebase operations.
+
 ## Testing
 
 ```bash

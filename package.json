@@ -112,7 +112,8 @@
     "generate-openapi": "node scripts/generate-openapi.js",
     "version:sync": "node scripts/sync-version.js",
     "version": "node scripts/sync-version.js && node scripts/generate-openapi.js && git add openclaw.plugin.json openapi.json",
-    "postinstall": "npx camoufox-js fetch || true"
+    "postinstall": "npx camoufox-js fetch || true",
+    "install:camoufox-v146": "scripts/install-camoufox-v146-official-prerelease.sh"
   },
   "dependencies": {
     "camoufox-js": "^0.8.5",

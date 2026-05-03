@@ -35,6 +35,7 @@ import { cleanupOrphanedTempFiles, cleanupStaleFirefoxProfiles } from './lib/tmp
 import { coalesceInflight } from './lib/inflight.js';
 import { createReporter, createTabHealthTracker, collectResourceSnapshot, classifyProxyError } from './lib/reporter.js';
 import { mountDocs } from './lib/openapi.js';
+import { checkCompositor } from './lib/launcher.js';
 
 const CONFIG = loadConfig();
 
@@ -852,13 +853,39 @@ async function launchBrowserInstance() {
     let vdDisplay = undefined;
     let candidateBrowser = null;
 
+    const existingDisplay = CONFIG.display || process.env.DISPLAY || '';
+    let hasCompositor = false;
+    if (existingDisplay && os.platform() === 'linux') {
+      hasCompositor = await checkCompositor();
+    }
+
+    const launchPolicy = {
+      existingDisplay,
+      hasCompositor,
+      useExistingDisplay: false,
+      requireHeaded: false,
+      allowVirtualDisplay: true,
+      failReason: null,
+      hostOS,
+      attempt,
+    };
+    await pluginEvents.emitAsync('browser:prepareLaunch', launchPolicy);
+    if (launchPolicy.failReason) {
+      throw new Error(launchPolicy.failReason);
+    }
+
+    const useExistingDisplay = !!(launchPolicy.useExistingDisplay && existingDisplay && hasCompositor);
+
     try {
-      if (os.platform() === 'linux') {
+      if (!useExistingDisplay && os.platform() === 'linux' && launchPolicy.allowVirtualDisplay !== false) {
         localVirtualDisplay = pluginCtx.createVirtualDisplay();
         vdDisplay = localVirtualDisplay.get();
         log('info', 'xvfb virtual display started', { display: vdDisplay, attempt });
       }
     } catch (err) {
+      if (launchPolicy.requireHeaded || launchPolicy.allowVirtualDisplay === false) {
+        throw err;
+      }
       log('warn', 'xvfb not available, falling back to headless', { error: err.message, attempt });
       localVirtualDisplay = null;
     }
@@ -878,15 +905,19 @@ async function launchBrowserInstance() {
 
     try {
       const options = await launchOptions({
-        headless: useVirtualDisplay ? false : true,
+        headless: useExistingDisplay || useVirtualDisplay ? false : true,
         os: hostOS,
-        humanize: true,
+        humanize: CONFIG.interaction.humanize ? CONFIG.interaction.nativeHumanizeMax : false,
         enable_cache: true,
+        locale: CONFIG.camoufox.locale,
         proxy: launchProxy,
         geoip: !!launchProxy,
         virtual_display: vdDisplay,
       });
       options.proxy = normalizePlaywrightProxy(options.proxy);
+      if (CONFIG.camoufox.executablePath) options.executable_path = CONFIG.camoufox.executablePath;
+      if (CONFIG.camoufox.firefoxVersion) options.ff_version = CONFIG.camoufox.firefoxVersion;
+      if (CONFIG.camoufox.locale) options.locale = CONFIG.camoufox.locale;
       await pluginEvents.emitAsync('browser:launching', { options });
 
       candidateBrowser = await firefox.launch(options);
@@ -925,6 +956,7 @@ async function launchBrowserInstance() {
         attempt,
         maxAttempts,
         virtualDisplay: useVirtualDisplay,
+        existingDisplay: useExistingDisplay ? existingDisplay : null,
         proxyMode: proxyPool?.mode || null,
         proxyServer: launchProxy?.server || null,
         proxySession: launchProxy?.sessionId || null,
@@ -969,6 +1001,18 @@ async function ensureBrowser() {
 // Helper to normalize userId to string (JSON body may parse as number)
 function normalizeUserId(userId) {
   return String(userId);
+}
+
+function getExistingSession(userId, options = {}) {
+  if (userId === undefined || userId === null) return null;
+  const { touch = true, route = null, action = null } = options;
+  const key = normalizeUserId(userId);
+  const session = sessions.get(key) || null;
+  if (session && touch) session.lastAccess = Date.now();
+  if (session) {
+    pluginEvents.emit('session:accessed', { userId: key, session, touch, route, action });
+  }
+  return session;
 }
 
 const sessionCreations = new Map();
@@ -1062,9 +1106,9 @@ async function getSession(userId, { trace = false } = {}) {
       // When geoip is active (proxy configured), camoufox auto-configures
       // locale/timezone/geolocation from the proxy IP. Without proxy, use defaults.
       if (!CONFIG.proxy.host) {
-        contextOptions.locale = 'en-US';
-        contextOptions.timezoneId = 'America/Los_Angeles';
-        contextOptions.geolocation = { latitude: 37.7749, longitude: -122.4194 };
+        contextOptions.locale = CONFIG.context.locale;
+        contextOptions.timezoneId = CONFIG.context.timezone;
+        contextOptions.geolocation = { latitude: CONFIG.context.latitude, longitude: CONFIG.context.longitude };
       }
       let sessionProxy = null;
       if (proxyPool?.canRotateSessions) {
@@ -1172,7 +1216,7 @@ function handleRouteError(err, req, res, extraFields = {}) {
   // Track consecutive timeouts per tab and auto-destroy stuck tabs
   if (userId && isTimeoutError(err)) {
     const tabId = req.body?.tabId || req.query?.tabId || req.params?.tabId;
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     if (session && tabId) {
       const found = findTab(session, tabId);
       if (found) {
@@ -1186,7 +1230,7 @@ function handleRouteError(err, req, res, extraFields = {}) {
   }
   // Lock queue timeout = tab is stuck. Destroy immediately.
   if (userId && isTabLockQueueTimeout(err)) {
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     if (session && tabId) {
       destroyTab(session, tabId, 'lock_queue', userId);
     }
@@ -1200,7 +1244,7 @@ function handleRouteError(err, req, res, extraFields = {}) {
   // Individual failures are noise. 3+ consecutive = the site is persistently broken.
   const FRUSTRATION_TYPES = new Set(['timeout', 'dead_context', 'nav_aborted']);
   if (FRUSTRATION_TYPES.has(failureType) && userId && tabId) {
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, tabId);
     if (found) {
       const ts = found.tabState;
@@ -1845,6 +1889,23 @@ async function refreshTabRefs(tabState, options = {}) {
   return refreshedRefs;
 }
 
+async function resolveInteractionLocator(tabState, { ref = null, selector = null, refreshReason = 'interaction', timeoutMs = null } = {}) {
+  if (ref) {
+    let locator = refToLocator(tabState.page, ref, tabState.refs);
+    if (!locator) {
+      tabState.refs = await refreshTabRefs(tabState, { reason: refreshReason, timeoutMs });
+      locator = refToLocator(tabState.page, ref, tabState.refs);
+    }
+    if (!locator) {
+      const maxRef = tabState.refs.size > 0 ? `e${tabState.refs.size}` : 'none';
+      throw new StaleRefsError(ref, maxRef, tabState.refs.size);
+    }
+    return locator;
+  }
+  if (selector) return tabState.page.locator(selector);
+  return null;
+}
+
 
 /**
  * @openapi
@@ -2023,7 +2084,7 @@ app.post('/tabs', async (req, res) => {
     }
 
     const result = await withTimeout((async () => {
-      const existing = sessions.get(normalizeUserId(userId));
+      const existing = getExistingSession(userId);
       if (trace && existing && !existing.tracePath) {
         throw Object.assign(
           new Error('trace must be set on session creation. DELETE /sessions/:userId first to restart with tracing.'),
@@ -2138,7 +2199,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
     const result = await withUserLimit(userId, () => withTimeout((async () => {
       await ensureBrowser();
       const resolvedSessionKey = sessionKey || listItemId || 'default';
-      let session = sessions.get(normalizeUserId(userId));
+      let session = getExistingSession(userId);
       let found = session && findTab(session, tabId);
       
       let tabState;
@@ -2345,7 +2406,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
     if (!userId) return res.status(400).json({ error: 'userId required' });
     const format = req.query.format || 'text';
     const offset = parseInt(req.query.offset) || 0;
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, req.params.tabId);
     if (!found) return res.status(404).json({ error: 'Tab not found' });
     
@@ -2526,7 +2587,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
 app.post('/tabs/:tabId/wait', async (req, res) => {
   try {
     const { userId, timeout = 10000, waitForNetwork = true } = req.body;
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, req.params.tabId);
     if (!found) return res.status(404).json({ error: 'Tab not found' });
     
@@ -2605,7 +2666,7 @@ app.post('/tabs/:tabId/click', async (req, res) => {
   try {
     const { userId, ref, selector } = req.body;
     if (!userId) return res.status(400).json({ error: 'userId required' });
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, tabId);
     if (!found) return res.status(404).json({ error: 'Tab not found' });
     
@@ -2617,6 +2678,23 @@ app.post('/tabs/:tabId/click', async (req, res) => {
     }
     
     const result = await withUserLimit(userId, () => withTabLock(tabId, async () => {
+      const clickPayload = {
+        handled: false,
+        result: null,
+        userId,
+        tabId,
+        session,
+        tabState,
+        ref,
+        selector,
+        request: req,
+        resolveLocator: (options = {}) => resolveInteractionLocator(tabState, { ref, selector, refreshReason: options.refreshReason || 'pre_click_plugin', timeoutMs: options.timeoutMs || null }),
+      };
+      await pluginEvents.emitAsync('tab:beforeClick', clickPayload);
+      if (clickPayload.handled) {
+        return clickPayload.result || { ok: true, url: tabState.page.url(), refsAvailable: tabState.refs.size > 0 };
+      }
+
       const clickStart = Date.now();
       const remainingBudget = () => Math.max(0, HANDLER_TIMEOUT_MS - 2000 - (Date.now() - clickStart));
       // Full mouse event sequence for stubborn JS click handlers (mirrors Swift WebView.swift)
@@ -2750,7 +2828,7 @@ app.post('/tabs/:tabId/click', async (req, res) => {
     log('error', 'click failed', { reqId: req.reqId, tabId, error: err.message });
     if (err.message?.includes('timed out')) {
       try {
-        const session = sessions.get(normalizeUserId(req.body.userId));
+        const session = getExistingSession(req.body.userId);
         const found = session && findTab(session, tabId);
         if (found?.tabState?.page && !found.tabState.page.isClosed()) {
           found.tabState.refs = await refreshTabRefs(found.tabState, { reason: 'click_timeout' });
@@ -2831,7 +2909,7 @@ app.post('/tabs/:tabId/type', async (req, res) => {
   
   try {
     const { userId, ref, selector, text, mode = 'fill', delay = 30, submit = false, pressEnter = false } = req.body;
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, tabId);
     if (!found) return res.status(404).json({ error: 'Tab not found' });
     
@@ -2851,6 +2929,27 @@ app.post('/tabs/:tabId/type', async (req, res) => {
     const shouldSubmit = submit || pressEnter;
     
     await withTabLock(tabId, async () => {
+      const typePayload = {
+        handled: false,
+        result: null,
+        userId,
+        tabId,
+        session,
+        tabState,
+        ref,
+        selector,
+        text,
+        mode,
+        delay,
+        submit: shouldSubmit,
+        request: req,
+        resolveLocator: (options = {}) => resolveInteractionLocator(tabState, { ref, selector, refreshReason: options.refreshReason || 'type', timeoutMs: options.timeoutMs || null }),
+      };
+      await pluginEvents.emitAsync('tab:beforeType', typePayload);
+      if (typePayload.handled) {
+        return typePayload.result || { ok: true };
+      }
+
       // Resolve and focus the target if ref/selector provided
       let locator = null;
       if (ref) {
@@ -2887,7 +2986,7 @@ app.post('/tabs/:tabId/type', async (req, res) => {
     log('error', 'type failed', { reqId: req.reqId, error: err.message });
     if (err.message?.includes('timed out') || err.message?.includes('not an <input>')) {
       try {
-        const session = sessions.get(normalizeUserId(req.body.userId));
+        const session = getExistingSession(req.body.userId);
         const found = session && findTab(session, tabId);
         if (found?.tabState?.page && !found.tabState.page.isClosed()) {
           found.tabState.refs = await refreshTabRefs(found.tabState, { reason: 'type_timeout' });
@@ -2955,7 +3054,7 @@ app.post('/tabs/:tabId/press', async (req, res) => {
   
   try {
     const { userId, key } = req.body;
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, tabId);
     if (!found) return res.status(404).json({ error: 'Tab not found' });
     
@@ -3023,7 +3122,7 @@ app.post('/tabs/:tabId/press', async (req, res) => {
 app.post('/tabs/:tabId/scroll', async (req, res) => {
   try {
     const { userId, direction = 'down', amount = 500 } = req.body;
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, req.params.tabId);
     if (!found) return res.status(404).json({ error: 'Tab not found' });
     
@@ -3090,7 +3189,7 @@ app.post('/tabs/:tabId/back', async (req, res) => {
   
   try {
     const { userId } = req.body;
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, tabId);
     if (!found) return res.status(404).json({ error: 'Tab not found' });
     
@@ -3167,7 +3266,7 @@ app.post('/tabs/:tabId/forward', async (req, res) => {
   
   try {
     const { userId } = req.body;
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, tabId);
     if (!found) return res.status(404).json({ error: 'Tab not found' });
     
@@ -3234,7 +3333,7 @@ app.post('/tabs/:tabId/refresh', async (req, res) => {
   
   try {
     const { userId } = req.body;
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, tabId);
     if (!found) return res.status(404).json({ error: 'Tab not found' });
     
@@ -3303,7 +3402,7 @@ app.get('/tabs/:tabId/links', async (req, res) => {
     const userId = req.query.userId;
     const limit = parseInt(req.query.limit) || 50;
     const offset = parseInt(req.query.offset) || 0;
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, req.params.tabId);
     if (!found) {
       log('warn', 'links: tab not found', { reqId: req.reqId, tabId: req.params.tabId, userId, hasSession: !!session });
@@ -3389,7 +3488,7 @@ app.get('/tabs/:tabId/downloads', async (req, res) => {
     const consume = req.query.consume === 'true';
     const maxBytesRaw = Number(req.query.maxBytes);
     const maxBytes = Number.isFinite(maxBytesRaw) && maxBytesRaw > 0 ? maxBytesRaw : MAX_DOWNLOAD_INLINE_BYTES;
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, req.params.tabId);
     if (!found) return res.status(404).json({ error: 'Tab not found' });
 
@@ -3464,7 +3563,7 @@ app.get('/tabs/:tabId/images', async (req, res) => {
     const limitRaw = Number(req.query.limit);
     const maxBytes = Number.isFinite(maxBytesRaw) && maxBytesRaw > 0 ? maxBytesRaw : MAX_DOWNLOAD_INLINE_BYTES;
     const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 20) : 8;
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, req.params.tabId);
     if (!found) return res.status(404).json({ error: 'Tab not found' });
 
@@ -3526,7 +3625,7 @@ app.get('/tabs/:tabId/screenshot', async (req, res) => {
   try {
     const userId = req.query.userId;
     const fullPage = req.query.fullPage === 'true';
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, req.params.tabId);
     if (!found) return res.status(404).json({ error: 'Tab not found' });
     
@@ -3592,7 +3691,7 @@ app.get('/tabs/:tabId/screenshot', async (req, res) => {
 app.get('/tabs/:tabId/stats', async (req, res) => {
   try {
     const userId = req.query.userId;
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, req.params.tabId);
     if (!found) return res.status(404).json({ error: 'Tab not found' });
     
@@ -3670,7 +3769,7 @@ app.post('/tabs/:tabId/evaluate', express.json({ limit: '1mb' }), async (req, re
     if (!userId) return res.status(400).json({ error: 'userId is required' });
     if (!expression) return res.status(400).json({ error: 'expression is required' });
 
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, req.params.tabId);
     if (!found) return res.status(404).json({ error: 'Tab not found' });
 
@@ -3811,7 +3910,7 @@ app.post('/tabs/:tabId/extract', express.json({ limit: '256kb' }), async (req, r
     const check = validateExtractSchema(schema);
     if (!check.ok) return res.status(400).json({ error: check.error });
 
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, req.params.tabId);
     if (!found) return res.status(404).json({ error: 'Tab not found' });
 
@@ -3880,7 +3979,7 @@ app.delete('/tabs/:tabId', async (req, res) => {
   try {
     const userId = req.query.userId || req.body?.userId;
     if (!userId) return res.status(400).json({ error: 'userId required (query or body)' });
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, req.params.tabId);
     if (found) {
       if (found.tabState.navigateAbort) found.tabState.navigateAbort.abort();
@@ -3942,7 +4041,7 @@ app.delete('/tabs/group/:listItemId', async (req, res) => {
   try {
     const userId = req.query.userId || req.body?.userId;
     if (!userId) return res.status(400).json({ error: 'userId required (query or body)' });
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const group = session?.tabGroups.get(req.params.listItemId);
     if (group) {
       for (const [tabId, tabState] of group) {
@@ -4409,7 +4508,7 @@ app.get('/', (req, res) => {
 app.get('/tabs', async (req, res) => {
   try {
     const userId = req.query.userId;
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     
     if (!session) {
       return res.json({ running: true, tabs: [] });
@@ -4660,7 +4759,7 @@ app.post('/navigate', async (req, res) => {
     const urlErr = validateUrl(url);
     if (urlErr) return res.status(400).json({ error: urlErr });
     
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, targetId);
     if (!found) {
       return res.status(404).json({ error: 'Tab not found' });
@@ -4752,7 +4851,7 @@ app.get('/snapshot', async (req, res) => {
       return res.status(400).json({ error: 'userId is required' });
     }
     
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, targetId);
     if (!found) {
       return res.status(404).json({ error: 'Tab not found' });
@@ -4920,7 +5019,7 @@ app.post('/act', async (req, res) => {
       return res.status(400).json({ error: 'kind is required' });
     }
     
-    const session = sessions.get(normalizeUserId(userId));
+    const session = getExistingSession(userId);
     const found = session && findTab(session, targetId);
     if (!found) {
       return res.status(404).json({ error: 'Tab not found' });
